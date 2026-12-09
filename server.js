@@ -15,6 +15,8 @@ const PORT = Number(process.env.PORT) || 3000;
 const API_KEY = (process.env.GEMINI_API_KEY || "").trim();
 const MODEL = (process.env.GEMINI_MODEL || "gemini-3.8-flash").trim();
 const FALLBACK_MODEL = (process.env.GEMINI_FALLBACK_MODEL || "gemini-3.5-flash-lite").trim();
+// Thinking level: low is much faster for chat. Use medium/high for hard work.
+const THINKING_LEVEL = (process.env.GEMINI_THINKING_LEVEL || "low").trim();
 function envNumber(name, fallback) {
   const raw = process.env[name];
   if (raw === undefined || raw === null || String(raw).trim() === "") return fallback;
@@ -33,23 +35,27 @@ const MODES = {
   balanced: {
     label: "Balanced",
     temperature: 0.7,
+    thinking: THINKING_LEVEL,
     addendum: "Keep answers balanced: complete but not long.",
   },
   creative: {
     label: "Creative",
     temperature: 1.1,
+    thinking: THINKING_LEVEL,
     addendum:
       "Be more creative and expressive. Use vivid language and fresh ideas, but stay accurate and clear.",
   },
   precise: {
     label: "Precise",
     temperature: 0.2,
+    thinking: THINKING_LEVEL,
     addendum:
       "Be precise and direct. Use short answers, exact facts and no filler. When facts are uncertain, say so.",
   },
   code: {
     label: "Code Helper",
     temperature: 0.35,
+    thinking: THINKING_LEVEL === "minimal" ? "low" : THINKING_LEVEL,
     addendum:
       "Act as an expert software engineer. Give working code, explain decisions briefly, and point out edge cases and security risks. Use fenced code blocks with a language tag.",
   },
@@ -121,6 +127,7 @@ function rollDay() {
     stats.day = key;
     stats.siteCount = 0;
     stats.visitors.clear();
+    modelSkip.clear();
   }
 }
 
@@ -157,7 +164,60 @@ const chatLimiter = rateLimit({
 /* Gemini client                                                       */
 /* ------------------------------------------------------------------ */
 
-const ai = API_KEY ? new GoogleGenAI({ apiKey: API_KEY }) : null;
+const ai = API_KEY
+  ? new GoogleGenAI({
+      apiKey: API_KEY,
+      httpOptions: {
+        // The SDK retries 429/5xx up to 5 times by default, which can add a minute
+        // of waiting before Nutrion can use the backup model. Nutrion retries itself.
+        retryOptions: { attempts: 1 },
+      },
+    })
+  : null;
+
+/* A model that runs out of quota is skipped, so the next answer is fast. */
+const modelSkip = new Map(); // model -> { until: number, daily: boolean }
+
+function retryInMs(text) {
+  const match = /retry in (?:([\d.]+)h)?(?:([\d.]+)m)?(?:([\d.]+)s)?/.exec(text);
+  if (!match) return 60000;
+  const [, h, m, s] = match;
+  const ms =
+    (Number(h || 0) * 3600 + Number(m || 0) * 60 + Number(s || 0)) * 1000;
+  if (!ms) return 60000;
+  return Math.min(Math.max(ms, 30000), 12 * 60 * 60 * 1000);
+}
+
+function skipModel(model, error) {
+  const status = statusOf(error);
+  const text = textOf(error);
+  if (status === 404) {
+    // The model does not exist for this key: never try it again today.
+    modelSkip.set(model, { until: Date.now() + 24 * 60 * 60 * 1000, daily: true });
+    return;
+  }
+  if (status === 429 || text.includes("resource_exhausted") || text.includes("quota")) {
+    const daily = text.includes("per day") || text.includes("daily");
+    modelSkip.set(model, {
+      until: daily ? Date.now() + 60 * 60 * 1000 : Date.now() + retryInMs(text),
+      daily,
+    });
+    console.log(`[Nutrion] ${model} skipped for ${daily ? "an hour" : "a moment"} (quota)`);
+  }
+}
+
+function modelOnSkip(model) {
+  const entry = modelSkip.get(model);
+  if (!entry) return false;
+  if (entry.until > Date.now()) return true;
+  modelSkip.delete(model);
+  return false;
+}
+
+function usableModels() {
+  const all = FALLBACK_MODEL && FALLBACK_MODEL !== MODEL ? [MODEL, FALLBACK_MODEL] : [MODEL];
+  return all.filter((model) => !modelOnSkip(model));
+}
 
 function buildSystemInstruction(mode) {
   const preset = MODES[mode] || MODES.balanced;
@@ -466,6 +526,18 @@ app.post("/api/chat", chatLimiter, async (req, res) => {
     return;
   }
 
+  // If every model is out of quota, say so at once instead of waiting.
+  const models = usableModels();
+  if (!models.length) {
+    res.status(503).json({
+      type: "error",
+      code: "rate_limited",
+      retry: true,
+      message: "Nutrion is very busy right now. Wait about a minute, then press Retry.",
+    });
+    return;
+  }
+
   stats.siteCount += 1;
   stats.visitors.set(ip, visitorCount(ip) + 1);
 
@@ -491,8 +563,6 @@ app.post("/api/chat", chatLimiter, async (req, res) => {
     return true;
   };
 
-  const models = FALLBACK_MODEL && FALLBACK_MODEL !== MODEL ? [MODEL, FALLBACK_MODEL] : [MODEL];
-
   let answer = "";
   let lastError = null;
   let finished = false;
@@ -506,7 +576,10 @@ app.post("/api/chat", chatLimiter, async (req, res) => {
         model,
         input,
         system_instruction: buildSystemInstruction(mode),
-        generation_config: { temperature: preset.temperature },
+        generation_config: {
+          temperature: preset.temperature,
+          thinking_level: preset.thinking,
+        },
         store: false,
         stream: true,
       });
@@ -521,6 +594,7 @@ app.post("/api/chat", chatLimiter, async (req, res) => {
         if (event?.event_type === "interaction.failed") {
           lastError = new Error(event?.error?.message || "Interaction failed");
           lastError.status = event?.error?.status;
+          lastError.body = event?.error?.message || "";
           break;
         }
       }
@@ -551,6 +625,7 @@ app.post("/api/chat", chatLimiter, async (req, res) => {
       break;
     } catch (error) {
       lastError = error;
+      skipModel(model, error);
       // Try the fallback model only when the first one failed before any text.
       if (!producedText && i < models.length - 1 && shouldUseFallback(error)) {
         continue;
@@ -609,5 +684,6 @@ app.use((error, req, res, next) => {
 app.listen(PORT, "0.0.0.0", () => {
   console.log(`[Nutrion] Listening on port ${PORT}`);
   console.log(`[Nutrion] Model: ${MODEL} (fallback: ${FALLBACK_MODEL})`);
+  console.log(`[Nutrion] Thinking level: ${THINKING_LEVEL}`);
   console.log(`[Nutrion] API key configured: ${API_KEY ? "yes" : "no"}`);
 });

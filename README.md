@@ -24,7 +24,12 @@ through a small Node.js server. The API key stays on the server, so visitors nev
 - Server: Node.js 20+ and Express in `server.js`, a secure proxy to Gemini
 - SDK: the official `@google/genai` package, server side only
 - Gemini API: the **Interactions API** (not the old `generateContent`), streaming with `stream: true`
-- Models: `gemini-3.8-flash`, with `gemini-3.5-flash-lite` as fallback
+- Models: `gemini-3.5-flash-lite`, with `gemini-3.1-flash-lite` as fallback
+- Speed: `thinking_level` is set to `low`, so answers start in about 1–2 seconds
+
+Why Flash-Lite? On the free Gemini plan, `gemini-3.8-flash` gives only 20 requests a day.
+Flash-Lite gives 500 a day, so a public site keeps working. If you pay for Gemini, set
+`GEMINI_MODEL=gemini-3.8-flash` in `.env` (and on your host) to get the larger model.
 
 ```
 server.js              Express server, validation, quotas, SSE proxy
@@ -56,8 +61,9 @@ Open `.env` and paste your key after `GEMINI_API_KEY=`:
 
 ```
 GEMINI_API_KEY=your-key-here
-GEMINI_MODEL=gemini-3.8-flash
-GEMINI_FALLBACK_MODEL=gemini-3.5-flash-lite
+GEMINI_MODEL=gemini-3.5-flash-lite
+GEMINI_FALLBACK_MODEL=gemini-3.1-flash-lite
+GEMINI_THINKING_LEVEL=low
 PORT=3000
 RATE_LIMIT_PER_MINUTE=10
 PER_VISITOR_DAILY_LIMIT=40
@@ -75,8 +81,9 @@ npm start
 
 Open <http://localhost:3000>. The health check is at <http://localhost:3000/health>.
 
-If a model name is not available, Nutrion tries the fallback model. If both fail, you see a
-friendly message with a **Retry** button.
+If a model name is not available, or it runs out of free quota, Nutrion tries the fallback model.
+A model that failed is skipped for a while, so the next answer stays fast.
+If both models fail, you see a friendly message with a **Retry** button.
 
 ## Protect your free quota
 
@@ -126,7 +133,7 @@ set `GEMINI_API_KEY`, and set `PORT` if the host asks for one.
 | Message | Cause |
 | --- | --- |
 | "The server API key is missing or not valid." | Wrong or missing `GEMINI_API_KEY` |
-| "Nutrion is very busy right now." | The Gemini free quota is used up (429) |
+| "Nutrion is very busy right now." | The Gemini free quota is used up (429). Wait for the reset, or use a new key |
 | "The answer was blocked by the safety filter." | The reply was blocked |
 | "The chosen AI model is not available now." | Model name is wrong or retired |
 | "Nutrion lost the network connection." | No internet, or the host slept |
